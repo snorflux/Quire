@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../../../app/providers.dart';
 import '../../../core/theme/sun_reader_theme.dart';
+import '../data/opds_client.dart';
 import '../domain/opds_entry.dart';
 
 final opdsCatalogsProvider = StreamProvider<List<OpdsCatalog>>((ref) {
@@ -40,7 +42,14 @@ class _OpdsScreenState extends ConsumerState<OpdsScreen> {
       _history.clear();
       _error = null;
     });
-    await _loadUrl(Uri.parse(catalog.baseUrl), replaceHistory: true);
+    try {
+      await _loadUrl(
+        OpdsClient.normalizeFeedUri(catalog.baseUrl),
+        replaceHistory: true,
+      );
+    } catch (e) {
+      if (mounted) setState(() => _error = e.toString());
+    }
   }
 
   Future<void> _loadUrl(Uri url, {bool replaceHistory = false}) async {
@@ -416,6 +425,7 @@ class _OpdsScreenState extends ConsumerState<OpdsScreen> {
                             child: Image.network(
                               entry.coverHref!,
                               fit: BoxFit.cover,
+                              headers: _imageHeaders(_activeCatalog),
                               errorBuilder: (_, _, _) =>
                                   ColoredBox(color: palette.surfaceElevated),
                             ),
@@ -503,95 +513,134 @@ class _OpdsScreenState extends ConsumerState<OpdsScreen> {
     );
   }
 
+  Map<String, String>? _imageHeaders(OpdsCatalog? catalog) {
+    final user = catalog?.username;
+    final pass = catalog?.password;
+    if (user == null || user.isEmpty || pass == null) return null;
+    final token = base64Encode(utf8.encode('$user:$pass'));
+    return {'Authorization': 'Basic $token'};
+  }
+
   void _showAddCatalogSheet(BuildContext context) {
     final nameCtrl = TextEditingController(text: 'Calibre Server');
-    final urlCtrl = TextEditingController(text: 'http://10.0.2.2:8080/opds');
+    final urlCtrl = TextEditingController();
     final userCtrl = TextEditingController();
     final passCtrl = TextEditingController();
+    String? formError;
 
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       builder: (sheetCtx) {
         final palette = sheetCtx.sunPalette;
-        return SunSheet(
-          subtitle: 'OPDS Catalog',
-          title: 'Add Feed',
-          avoidKeyboard: true,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              TextField(
-                controller: nameCtrl,
-                style: TextStyle(color: palette.ink),
-                decoration: SunReaderTheme.inputDecoration(
-                  palette,
-                  labelText: 'Name',
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: urlCtrl,
-                style: TextStyle(color: palette.ink),
-                decoration: SunReaderTheme.inputDecoration(
-                  palette,
-                  labelText: 'OPDS Feed URL',
-                ),
-              ),
-              const SizedBox(height: 10),
-              Row(
+        return StatefulBuilder(
+          builder: (sheetCtx, setSheetState) {
+            return SunSheet(
+              subtitle: 'OPDS Catalog',
+              title: 'Add Feed',
+              avoidKeyboard: true,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Expanded(
-                    child: TextField(
-                      controller: userCtrl,
-                      style: TextStyle(color: palette.ink),
-                      decoration: SunReaderTheme.inputDecoration(
-                        palette,
-                        labelText: 'Username (optional)',
-                      ),
+                  TextField(
+                    controller: nameCtrl,
+                    style: TextStyle(color: palette.ink),
+                    decoration: SunReaderTheme.inputDecoration(
+                      palette,
+                      labelText: 'Name',
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: TextField(
-                      controller: passCtrl,
-                      obscureText: true,
-                      style: TextStyle(color: palette.ink),
-                      decoration: SunReaderTheme.inputDecoration(
-                        palette,
-                        labelText: 'Password (optional)',
-                      ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: urlCtrl,
+                    keyboardType: TextInputType.url,
+                    style: TextStyle(color: palette.ink),
+                    decoration: SunReaderTheme.inputDecoration(
+                      palette,
+                      labelText: 'OPDS Feed URL',
+                      hintText: 'http://192.168.0.2:8080/opds',
                     ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    'You can enter host:port or host:port/opds; http:// and Calibre /opds are handled automatically.',
+                    style: TextStyle(fontSize: 11.5, color: palette.inkMuted),
+                  ),
+                  if (formError != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      formError!,
+                      style: TextStyle(fontSize: 12, color: palette.accent),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: userCtrl,
+                          style: TextStyle(color: palette.ink),
+                          decoration: SunReaderTheme.inputDecoration(
+                            palette,
+                            labelText: 'Username (optional)',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: TextField(
+                          controller: passCtrl,
+                          obscureText: true,
+                          style: TextStyle(color: palette.ink),
+                          decoration: SunReaderTheme.inputDecoration(
+                            palette,
+                            labelText: 'Password (optional)',
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
+                  SunPillButton(
+                    label: 'Save catalog',
+                    expand: true,
+                    onTap: () async {
+                      final name = nameCtrl.text.trim();
+                      final rawUrl = urlCtrl.text.trim();
+                      if (name.isEmpty || rawUrl.isEmpty) {
+                        setSheetState(
+                          () => formError = 'Please enter both name and URL.',
+                        );
+                        return;
+                      }
+                      late final Uri normalized;
+                      try {
+                        normalized = OpdsClient.normalizeFeedUri(rawUrl);
+                      } catch (e) {
+                        setSheetState(() => formError = e.toString());
+                        return;
+                      }
+                      final id = 'cat_${DateTime.now().microsecondsSinceEpoch}';
+                      await ref.read(opdsRepositoryProvider).saveCatalog(
+                            OpdsCatalog(
+                              id: id,
+                              name: name,
+                              baseUrl: normalized.toString(),
+                              username: userCtrl.text.trim().isEmpty
+                                  ? null
+                                  : userCtrl.text.trim(),
+                              password:
+                                  passCtrl.text.isEmpty ? null : passCtrl.text,
+                            ),
+                          );
+                      if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
+                    },
                   ),
                 ],
               ),
-              const SizedBox(height: 18),
-              SunPillButton(
-                label: 'Save catalog',
-                expand: true,
-                onTap: () async {
-                  final name = nameCtrl.text.trim();
-                  final url = urlCtrl.text.trim();
-                  if (name.isEmpty || url.isEmpty) return;
-                  final id = 'cat_${DateTime.now().microsecondsSinceEpoch}';
-                  await ref.read(opdsRepositoryProvider).saveCatalog(
-                        OpdsCatalog(
-                          id: id,
-                          name: name,
-                          baseUrl: url,
-                          username: userCtrl.text.trim().isEmpty
-                              ? null
-                              : userCtrl.text.trim(),
-                          password:
-                              passCtrl.text.isEmpty ? null : passCtrl.text,
-                        ),
-                      );
-                  if (sheetCtx.mounted) Navigator.of(sheetCtx).pop();
-                },
-              ),
-            ],
-          ),
+            );
+          },
         );
       },
     );

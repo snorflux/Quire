@@ -37,9 +37,25 @@ class ReaderShellScreen extends ConsumerStatefulWidget {
 
 class _ReaderShellScreenState extends ConsumerState<ReaderShellScreen> {
   final _scaffoldKey = GlobalKey<ScaffoldState>();
+  final _readerViewportKey = GlobalKey();
   double? _scrubValue;
   String? _openedEditorId;
   bool? _lastImmersiveVisible;
+
+  void _reportViewportRect(ReaderSessionController controller) {
+    final ctx = _readerViewportKey.currentContext;
+    if (ctx == null) return;
+    final box = ctx.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return;
+    final dpr = MediaQuery.devicePixelRatioOf(ctx);
+    final topLeft = box.localToGlobal(Offset.zero);
+    controller.setViewportRectPx(
+      (topLeft.dx * dpr).round(),
+      (topLeft.dy * dpr).round(),
+      (box.size.width * dpr).round(),
+      (box.size.height * dpr).round(),
+    );
+  }
 
   @override
   void dispose() {
@@ -103,6 +119,10 @@ class _ReaderShellScreenState extends ConsumerState<ReaderShellScreen> {
         !session.typography.scrollMode &&
         !prefs.eInkMode;
 
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _reportViewportRect(controller);
+    });
+
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: isDarkPaper
           ? SystemUiOverlayStyle.light.copyWith(statusBarColor: Colors.transparent)
@@ -119,26 +139,29 @@ class _ReaderShellScreenState extends ConsumerState<ReaderShellScreen> {
               child: SafeArea(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(4, 24, 4, 20),
-                  child: session.isReady
-                      ? PageTurnOverlay(
-                          controller: controller.pageTurnController,
-                          animation: prefs.pageTurnAnimation,
-                          eInkMode: prefs.eInkMode,
-                          hardwareAccelerationEnabled:
-                              prefs.hardwareAccelerationEnabled,
-                          paperColor: paper.bg,
-                          isDarkPaper: isDarkPaper,
-                          child: _buildInteractiveSurface(
-                            context,
-                            controller,
-                            prefs,
+                  child: SizedBox.expand(
+                    key: _readerViewportKey,
+                    child: session.isReady
+                        ? PageTurnOverlay(
+                            controller: controller.pageTurnController,
+                            animation: prefs.pageTurnAnimation,
+                            eInkMode: prefs.eInkMode,
+                            hardwareAccelerationEnabled:
+                                prefs.hardwareAccelerationEnabled,
+                            paperColor: paper.bg,
+                            isDarkPaper: isDarkPaper,
+                            child: _buildInteractiveSurface(
+                              context,
+                              controller,
+                              prefs,
+                            ),
+                          )
+                        : Center(
+                            child: CircularProgressIndicator(
+                              color: palette.accent,
+                            ),
                           ),
-                        )
-                      : Center(
-                          child: CircularProgressIndicator(
-                            color: palette.accent,
-                          ),
-                        ),
+                  ),
                 ),
               ),
             ),

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:archive/archive.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:sun_reader/core/platform/local_network_channel.dart';
 import 'package:sun_reader/core/theme/sun_reader_theme.dart';
 import 'package:sun_reader/features/library/data/book_metadata_extractor.dart';
 import 'package:sun_reader/features/library/domain/book.dart';
@@ -227,6 +228,18 @@ void main() {
     expect(feed.entries.first.authors, ['Frank Herbert']);
     expect(feed.entries.first.coverHref, 'http://10.0.2.2:8080/covers/1.jpg');
     expect(feed.entries.first.links.first.shortFormatLabel, 'EPUB');
+    expect(
+      OpdsClient.normalizeFeedUri('192.168.0.2:8080/opds').toString(),
+      'http://192.168.0.2:8080/opds',
+    );
+    expect(
+      OpdsClient.normalizeFeedUri('192.168.0.2:8080').toString(),
+      'http://192.168.0.2:8080',
+    );
+    expect(LocalNetworkChannel.isLocalNetworkHost('192.168.0.2'), isTrue);
+    expect(LocalNetworkChannel.isLocalNetworkHost('10.0.2.2'), isTrue);
+    expect(LocalNetworkChannel.isLocalNetworkHost('calibre.local'), isTrue);
+    expect(LocalNetworkChannel.isLocalNetworkHost('standardebooks.org'), isFalse);
   });
 
   test('BookSyncPayload.merge applies LWW progress and respects tombstones', () {

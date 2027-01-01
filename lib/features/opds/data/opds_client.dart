@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:xml/xml.dart';
 
 import '../../../core/errors/app_exception.dart';
+import '../../../core/platform/local_network_channel.dart';
 import '../../../core/storage/app_database.dart' as db;
 import '../domain/opds_entry.dart';
 import '../domain/opds_repository.dart';
@@ -86,20 +87,93 @@ class OpdsClient implements OpdsRepository {
     await _saveSecret(id, null);
   }
 
+  /// Normalizes user-entered URLs (for example `192.168.0.2:8080/opds`) to a valid http(s) URI.
+  static Uri normalizeFeedUri(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      throw const OpdsException('OPDS feed URL is empty.');
+    }
+    final hasScheme = RegExp(r'^[a-zA-Z][a-zA-Z0-9+.-]*://').hasMatch(trimmed);
+    final candidate = hasScheme ? trimmed : 'http://$trimmed';
+    final uri = Uri.tryParse(candidate);
+    if (uri == null || !uri.hasAuthority || uri.host.isEmpty) {
+      throw OpdsException('Invalid OPDS URL: "$trimmed"');
+    }
+    return uri;
+  }
+
   @override
   Future<OpdsFeed> fetchFeed(Uri url, {String? username, String? password}) async {
+    final target = (url.scheme == 'http' || url.scheme == 'https')
+        ? url
+        : normalizeFeedUri(url.toString());
+    if (!await LocalNetworkChannel.ensureAccessForUri(target)) {
+      throw OpdsException(
+        'Local network permission is required to connect to ${target.host}. Allow Nearby / Local network access in Android Settings.',
+      );
+    }
+    return _fetchFeedInternal(
+      target,
+      username: username,
+      password: password,
+      allowCalibreFallback: true,
+    );
+  }
+
+  Future<OpdsFeed> _fetchFeedInternal(
+    Uri url, {
+    required String? username,
+    required String? password,
+    required bool allowCalibreFallback,
+  }) async {
+    final headers = <String, String>{
+      'Accept':
+          'application/atom+xml, application/opds+json, application/xml, text/xml;q=0.9, */*;q=0.8',
+      ..._authHeaders(username, password),
+    };
     final response = await _http
-        .get(url, headers: _authHeaders(username, password))
+        .get(url, headers: headers)
         .timeout(const Duration(seconds: 15));
     if (response.statusCode >= 400) {
       throw OpdsException('OPDS HTTP ${response.statusCode} for $url');
     }
 
     final body = utf8.decode(response.bodyBytes, allowMalformed: true).trimLeft();
+    final contentType = response.headers['content-type']?.toLowerCase() ?? '';
+    final lowerBody = body.toLowerCase();
+    final isHtml = contentType.contains('text/html') ||
+        lowerBody.startsWith('<!doctype html') ||
+        lowerBody.startsWith('<html');
+
+    if (isHtml) {
+      final cleanPath = url.path.replaceFirst(RegExp(r'/+$'), '');
+      if (allowCalibreFallback && !cleanPath.endsWith('/opds')) {
+        final fallbackPath = cleanPath.isEmpty ? '/opds' : '$cleanPath/opds';
+        final fallbackUrl = url.replace(path: fallbackPath, query: null);
+        try {
+          return await _fetchFeedInternal(
+            fallbackUrl,
+            username: username,
+            password: password,
+            allowCalibreFallback: false,
+          );
+        } catch (_) {
+          // Surface a clear message referencing the user's original URL below.
+        }
+      }
+      throw OpdsException(
+        'Server at $url returned HTML instead of an OPDS XML/JSON feed. For Calibre Content Server, use http://<host>:<port>/opds.',
+      );
+    }
+
     if (body.startsWith('{')) {
       return parseOpds2Json(url, body);
     }
-    return parseAtomXml(url, body);
+    try {
+      return parseAtomXml(url, body);
+    } on XmlException catch (e) {
+      throw OpdsException('Invalid OPDS XML from $url: ${e.message}');
+    }
   }
 
   @override
@@ -166,14 +240,25 @@ class OpdsClient implements OpdsRepository {
           .toList(growable: false);
 
       final coverHref = links
-          .where((l) {
-            final rel = l.getAttribute('rel') ?? '';
-            return rel.contains('opds-spec.org/image');
-          })
-          .map((l) => l.getAttribute('href'))
-          .whereType<String>()
-          .map((h) => baseUrl.resolve(h).toString())
-          .firstOrNull;
+              .where((l) {
+                final rel = l.getAttribute('rel') ?? '';
+                return rel.contains('opds-spec.org/image/thumbnail') ||
+                    rel.endsWith('/thumbnail');
+              })
+              .map((l) => l.getAttribute('href'))
+              .whereType<String>()
+              .map((h) => baseUrl.resolve(h).toString())
+              .firstOrNull ??
+          links
+              .where((l) {
+                final rel = l.getAttribute('rel') ?? '';
+                return rel.contains('opds-spec.org/image') ||
+                    rel.contains('opds-spec.org/cover');
+              })
+              .map((l) => l.getAttribute('href'))
+              .whereType<String>()
+              .map((h) => baseUrl.resolve(h).toString())
+              .firstOrNull;
 
       final navHref = links
           .where((l) =>
@@ -325,6 +410,11 @@ class OpdsClient implements OpdsRepository {
     String? password,
   }) async {
     final uri = Uri.parse(link.href);
+    if (!await LocalNetworkChannel.ensureAccessForUri(uri)) {
+      throw OpdsException(
+        'Local network permission is required to download from ${uri.host}.',
+      );
+    }
     final response = await _http
         .get(uri, headers: _authHeaders(username, password))
         .timeout(const Duration(minutes: 2));

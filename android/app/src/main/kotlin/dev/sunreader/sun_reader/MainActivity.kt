@@ -1,10 +1,12 @@
 package dev.sunreader.sun_reader
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
+import android.os.Build
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -15,6 +17,8 @@ import android.provider.OpenableColumns
 import android.view.ActionMode
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PixelCopy
+import android.view.SurfaceView
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
@@ -22,6 +26,7 @@ import android.view.ViewGroup
 import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import androidx.fragment.app.Fragment
 import com.ryanheise.audioservice.AudioServiceFragmentActivity
@@ -40,6 +45,7 @@ class MainActivity : AudioServiceFragmentActivity() {
     private val pendingSharedPaths = mutableListOf<String>()
     private var pendingFolderResult: MethodChannel.Result? = null
     private var pendingWatchedFolderResult: MethodChannel.Result? = null
+    private var pendingLocalNetworkResult: MethodChannel.Result? = null
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeUserCss: String? = null
@@ -57,6 +63,10 @@ class MainActivity : AudioServiceFragmentActivity() {
     private var effectsScrollMode = false
     private var effectsChromeVisible = false
     private var effectsModalOpen = false
+    private var effectsWarmOverlayColor = Color.TRANSPARENT
+    private var effectsDimAlpha = 0f
+    private val effectsViewportRect = Rect()
+    private var hasEffectsViewportRect = false
     private var inTextSelectionMode = false
     private var forwardingSyntheticCancel = false
     private var touchTracking = false
@@ -66,10 +76,14 @@ class MainActivity : AudioServiceFragmentActivity() {
     private var downX = 0f
     private var downY = 0f
     private var downTime = 0L
+    private var lastCurlX = 0f
+    private var downCaptureGen = 0
     private var downEdgeBitmap: Bitmap? = null
+    private var pendingSnapshotConsumer: ((Bitmap?) -> Unit)? = null
     private var velocityTracker: VelocityTracker? = null
     private val tempRect = Rect()
     private val tempLoc = IntArray(2)
+    private val containerLoc = IntArray(2)
     private val touchSlop by lazy { ViewConfiguration.get(this).scaledTouchSlop.toFloat() }
 
     private val supportedExtensions = setOf("epub", "cbz", "pdf")
@@ -106,6 +120,13 @@ class MainActivity : AudioServiceFragmentActivity() {
             }
         }
 
+    private val localNetworkPermLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val res = pendingLocalNetworkResult
+            pendingLocalNetworkResult = null
+            res?.success(granted)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         extractIncomingUris(intent)
@@ -123,6 +144,29 @@ class MainActivity : AudioServiceFragmentActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+
+        MethodChannel(messenger, "dev.sunreader/local_network").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "ensureAccess" -> {
+                    if (Build.VERSION.SDK_INT < 37) {
+                        result.success(true)
+                        return@setMethodCallHandler
+                    }
+                    val perm = "android.permission.ACCESS_LOCAL_NETWORK"
+                    val granted = ContextCompat.checkSelfPermission(this, perm) ==
+                        PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        result.success(true)
+                    } else if (pendingLocalNetworkResult != null) {
+                        result.error("BUSY", "Permission request already active", null)
+                    } else {
+                        pendingLocalNetworkResult = result
+                        localNetworkPermLauncher.launch(perm)
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
 
         MethodChannel(messenger, "dev.sunreader/hardware_keys").setMethodCallHandler { call, result ->
             when (call.method) {
@@ -270,15 +314,38 @@ class MainActivity : AudioServiceFragmentActivity() {
                     effectsChromeVisible = call.argument<Boolean>("chromeVisible") ?: false
                     effectsModalOpen = call.argument<Boolean>("modalOpen") ?: false
                     hardwareAccelerationEnabled = call.argument<Boolean>("hwAccel") ?: true
-                    if (!effectsActive || effectsEInk || effectsScrollMode || effectsMode == "none") {
+                    effectsWarmOverlayColor =
+                        (call.argument<Number>("warmOverlayColor")?.toInt()) ?: Color.TRANSPARENT
+                    effectsDimAlpha =
+                        (call.argument<Number>("dimAlpha")?.toFloat()) ?: 0f
+
+                    val leftPx = (call.argument<Number>("leftPx")?.toInt()) ?: 0
+                    val topPx = (call.argument<Number>("topPx")?.toInt()) ?: 0
+                    val widthPx = (call.argument<Number>("widthPx")?.toInt()) ?: 0
+                    val heightPx = (call.argument<Number>("heightPx")?.toInt()) ?: 0
+                    if (widthPx > 0 && heightPx > 0) {
+                        effectsViewportRect.set(leftPx, topPx, leftPx + widthPx, topPx + heightPx)
+                        hasEffectsViewportRect = true
+                    } else if (!effectsActive) {
+                        hasEffectsViewportRect = false
+                    }
+
+                    if (!effectsActive || effectsEInk || effectsScrollMode || effectsMode == "none" ||
+                        effectsChromeVisible || effectsModalOpen
+                    ) {
                         findPageCurlOverlay()?.cancelImmediately()
                     } else {
-                        ensurePageCurlOverlay()?.configure(
-                            effectMode = effectsMode,
-                            paperColor = effectsPaperColor,
-                            isDarkPaper = effectsIsDark,
-                            hwAccel = hardwareAccelerationEnabled,
-                        )
+                        ensurePageCurlOverlay()?.let { overlay ->
+                            overlay.configure(
+                                effectMode = effectsMode,
+                                paperColor = effectsPaperColor,
+                                isDarkPaper = effectsIsDark,
+                                hwAccel = hardwareAccelerationEnabled,
+                                warmOverlayColor = effectsWarmOverlayColor,
+                                dimOverlayAlpha = effectsDimAlpha,
+                            )
+                            syncOverlayBounds(overlay)
+                        }
                     }
                     result.success(null)
                 }
@@ -323,16 +390,19 @@ class MainActivity : AudioServiceFragmentActivity() {
     }
 
     private fun runOnWebViews(action: (WebView) -> Unit) {
-        val root = window?.decorView ?: return
-        val queue = ArrayDeque<View>()
-        queue.add(root)
-        while (queue.isNotEmpty()) {
-            val v = queue.removeFirst()
-            if (v is WebView) {
-                action(v)
-            } else if (v is ViewGroup) {
-                for (i in 0 until v.childCount) {
-                    queue.add(v.getChildAt(i))
+        val seen = LinkedHashSet<WebView>()
+        val roots = listOfNotNull(findNavigatorFragment()?.view, window?.decorView)
+        for (root in roots) {
+            val queue = ArrayDeque<View>()
+            queue.add(root)
+            while (queue.isNotEmpty()) {
+                val v = queue.removeFirst()
+                if (v is WebView) {
+                    if (seen.add(v)) action(v)
+                } else if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) {
+                        queue.add(v.getChildAt(i))
+                    }
                 }
             }
         }
@@ -474,29 +544,182 @@ class MainActivity : AudioServiceFragmentActivity() {
     private fun findNavigatorFragment(): Fragment? =
         supportFragmentManager.findFragmentByTag("NAVIGATOR_READER_FRAGMENT")
 
-    private fun findPageCurlOverlay(): PageCurlOverlayView? {
-        val root = findNavigatorFragment()?.view as? FrameLayout ?: return null
-        return root.findViewWithTag("sun_page_curl_overlay") as? PageCurlOverlayView
-    }
+    private fun contentHost(): FrameLayout? =
+        window?.findViewById(android.R.id.content)
+
+    private fun findPageCurlOverlay(): PageCurlOverlayView? =
+        contentHost()?.findViewWithTag("sun_page_curl_overlay") as? PageCurlOverlayView
 
     private fun ensurePageCurlOverlay(): PageCurlOverlayView? {
-        val root = findNavigatorFragment()?.view as? FrameLayout ?: return null
-        val existing = root.findViewWithTag<View>("sun_page_curl_overlay") as? PageCurlOverlayView
+        val host = contentHost() ?: return null
+        val existing = host.findViewWithTag<View>("sun_page_curl_overlay") as? PageCurlOverlayView
         if (existing != null) return existing
         return PageCurlOverlayView(this).apply {
             tag = "sun_page_curl_overlay"
-            configure(effectsMode, effectsPaperColor, effectsIsDark, hardwareAccelerationEnabled)
-            root.addView(
+            configure(
+                effectsMode,
+                effectsPaperColor,
+                effectsIsDark,
+                hardwareAccelerationEnabled,
+                effectsWarmOverlayColor,
+                effectsDimAlpha,
+            )
+            host.addView(
                 this,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
+            syncOverlayBounds(this)
         }
     }
 
-    private fun captureReaderBitmap(contentView: View): Bitmap? {
+    private fun resolveScreenViewportRect(contentView: View): Rect? {
+        if (hasEffectsViewportRect && effectsViewportRect.width() > 0 && effectsViewportRect.height() > 0) {
+            return Rect(effectsViewportRect)
+        }
+        val host = contentHost() ?: return null
+        if (contentView.width <= 0 || contentView.height <= 0) return null
+        contentView.getLocationOnScreen(tempLoc)
+        val l = tempLoc[0]
+        val t = tempLoc[1]
+        if (l == 0 && t == 0 && host.height > contentView.height + 16) {
+            // VirtualDisplay fallback: center within host window if locationOnScreen isn't projected.
+            val topPad = ((host.height - contentView.height) / 2).coerceAtLeast(0)
+            return Rect(0, topPad, contentView.width, topPad + contentView.height)
+        }
+        return Rect(l, t, l + contentView.width, t + contentView.height)
+    }
+
+    private fun syncOverlayBounds(overlay: PageCurlOverlayView) {
+        val host = contentHost() ?: return
+        val readerFrag = findNavigatorFragment()
+        val contentView = (readerFrag?.view as? FrameLayout)?.getChildAt(0)
+        val rect = if (hasEffectsViewportRect) {
+            Rect(effectsViewportRect)
+        } else if (contentView != null) {
+            resolveScreenViewportRect(contentView)
+        } else {
+            null
+        } ?: return
+
+        host.getLocationOnScreen(containerLoc)
+        val lp = (overlay.layoutParams as? FrameLayout.LayoutParams)
+            ?: FrameLayout.LayoutParams(rect.width(), rect.height())
+        val targetLeft = (rect.left - containerLoc[0]).coerceAtLeast(0)
+        val targetTop = (rect.top - containerLoc[1]).coerceAtLeast(0)
+        if (lp.width != rect.width() ||
+            lp.height != rect.height() ||
+            lp.leftMargin != targetLeft ||
+            lp.topMargin != targetTop
+        ) {
+            lp.width = rect.width()
+            lp.height = rect.height()
+            lp.leftMargin = targetLeft
+            lp.topMargin = targetTop
+            overlay.layoutParams = lp
+        }
+    }
+
+    private fun findFlutterSurfaceView(): SurfaceView? {
+        val decor = window?.decorView ?: return null
+        val q = ArrayDeque<View>()
+        q.add(decor)
+        while (q.isNotEmpty()) {
+            val v = q.removeFirst()
+            if (v is SurfaceView && v.holder.surface?.isValid == true && v.width > 0 && v.height > 0) {
+                return v
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) q.add(v.getChildAt(i))
+            }
+        }
+        return null
+    }
+
+    private fun captureReaderSurfaceAsync(
+        screenRect: Rect,
+        fallbackView: View,
+        onCaptured: (Bitmap?) -> Unit,
+    ) {
+        val sv = findFlutterSurfaceView()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            sv != null &&
+            screenRect.width() > 0 &&
+            screenRect.height() > 0
+        ) {
+            sv.getLocationOnScreen(containerLoc)
+            val sr = Rect(
+                (screenRect.left - containerLoc[0]).coerceIn(0, sv.width - 1),
+                (screenRect.top - containerLoc[1]).coerceIn(0, sv.height - 1),
+                (screenRect.right - containerLoc[0]).coerceIn(1, sv.width),
+                (screenRect.bottom - containerLoc[1]).coerceIn(1, sv.height),
+            )
+            val scale = 0.75f
+            val bw = (sr.width() * scale).toInt().coerceAtLeast(1)
+            val bh = (sr.height() * scale).toInt().coerceAtLeast(1)
+            val bmp = runCatching {
+                Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+            }.getOrNull()
+            if (bmp != null && sr.width() > 0 && sr.height() > 0) {
+                runCatching {
+                    PixelCopy.request(
+                        sv,
+                        sr,
+                        bmp,
+                        { code ->
+                            if (code == PixelCopy.SUCCESS) {
+                                onCaptured(bmp)
+                            } else {
+                                bmp.recycle()
+                                onCaptured(captureReaderSnapshot(fallbackView))
+                            }
+                        },
+                        mainHandler,
+                    )
+                }.onSuccess {
+                    return
+                }.onFailure {
+                    bmp.recycle()
+                }
+            }
+        }
+        onCaptured(captureReaderSnapshot(fallbackView))
+    }
+
+    private fun discardDownBitmap() {
+        downEdgeBitmap?.let { if (!it.isRecycled) it.recycle() }
+        downEdgeBitmap = null
+    }
+
+    private fun configureOverlay(overlay: PageCurlOverlayView) {
+        overlay.configure(
+            effectsMode,
+            effectsPaperColor,
+            effectsIsDark,
+            hardwareAccelerationEnabled,
+            effectsWarmOverlayColor,
+            effectsDimAlpha,
+        )
+        syncOverlayBounds(overlay)
+    }
+
+    private fun startCurlDragAndTurn(
+        bmp: Bitmap,
+        readerFrag: Fragment,
+        overlay: PageCurlOverlayView,
+        width: Float,
+    ) {
+        configureOverlay(overlay)
+        val p = (if (curlForward) (downX - lastCurlX) else (lastCurlX - downX)) / width
+        overlay.startInteractiveDrag(bmp, curlForward, p)
+        mainHandler.post {
+            performNavigatorTurn(readerFrag, curlForward, animated = false)
+        }
+    }
+
+    private fun captureReaderSnapshot(contentView: View): Bitmap? {
         val w = contentView.width
         val h = contentView.height
         if (w <= 0 || h <= 0) return null
@@ -516,7 +739,8 @@ class MainActivity : AudioServiceFragmentActivity() {
     private fun canTurnPage(readerRoot: ViewGroup, forward: Boolean): Boolean {
         val dir = if (forward) 1 else -1
         var activeWebView: WebView? = null
-        var viewPager: View? = null
+        var legacyPager: View? = null
+        var viewPager2: View? = null
         val rootRect = Rect()
         readerRoot.getGlobalVisibleRect(rootRect)
         val centerX = rootRect.centerX()
@@ -528,9 +752,13 @@ class MainActivity : AudioServiceFragmentActivity() {
             if (v is WebView && v.isShown && v.width > 0) {
                 if (v.getGlobalVisibleRect(tempRect) && centerX in tempRect.left..tempRect.right) {
                     activeWebView = v
+                } else if (activeWebView == null) {
+                    activeWebView = v
                 }
             } else if (v.javaClass.name == "androidx.viewpager2.widget.ViewPager2") {
-                viewPager = v
+                viewPager2 = v
+            } else if (v.javaClass.name.contains("ViewPager") && legacyPager == null) {
+                legacyPager = v
             }
             if (v is ViewGroup) {
                 for (i in 0 until v.childCount) {
@@ -542,10 +770,19 @@ class MainActivity : AudioServiceFragmentActivity() {
         if (activeWebView != null && activeWebView.canScrollHorizontally(dir)) {
             return true
         }
-        if (viewPager != null) {
+        if (legacyPager != null) {
             val ok = runCatching {
-                val currentItem = viewPager.javaClass.getMethod("getCurrentItem").invoke(viewPager) as Int
-                val adapter = viewPager.javaClass.getMethod("getAdapter").invoke(viewPager)
+                val currentItem = legacyPager.javaClass.getMethod("getCurrentItem").invoke(legacyPager) as Int
+                val adapter = legacyPager.javaClass.getMethod("getAdapter").invoke(legacyPager)
+                val count = (adapter?.javaClass?.getMethod("getCount")?.invoke(adapter) as? Int) ?: 0
+                if (forward) currentItem < count - 1 else currentItem > 0
+            }.getOrNull()
+            if (ok != null) return ok
+        }
+        if (viewPager2 != null) {
+            val ok = runCatching {
+                val currentItem = viewPager2.javaClass.getMethod("getCurrentItem").invoke(viewPager2) as Int
+                val adapter = viewPager2.javaClass.getMethod("getAdapter").invoke(viewPager2)
                 val itemCount = (adapter?.javaClass?.getMethod("getItemCount")?.invoke(adapter) as? Int) ?: 0
                 if (forward) currentItem < itemCount - 1 else currentItem > 0
             }.getOrNull()
@@ -578,15 +815,34 @@ class MainActivity : AudioServiceFragmentActivity() {
         val readerRoot = readerFrag.view as? FrameLayout ?: return false
         val contentView = readerRoot.getChildAt(0) ?: return false
         val overlay = ensurePageCurlOverlay() ?: return false
-        overlay.configure(effectsMode, effectsPaperColor, effectsIsDark, hardwareAccelerationEnabled)
+        val screenRect = resolveScreenViewportRect(contentView) ?: return false
+        overlay.configure(
+            effectsMode,
+            effectsPaperColor,
+            effectsIsDark,
+            hardwareAccelerationEnabled,
+            effectsWarmOverlayColor,
+            effectsDimAlpha,
+        )
+        syncOverlayBounds(overlay)
 
         if (!canTurnPage(readerRoot, forward)) return false
-        val bmp = captureReaderBitmap(contentView) ?: return false
-        if (!performNavigatorTurn(readerFrag, forward, animated = false)) {
-            bmp.recycle()
-            return false
+        findPageCurlOverlay()?.cancelImmediately()
+        downCaptureGen++
+        val gen = downCaptureGen
+        discardDownBitmap()
+        pendingSnapshotConsumer = null
+        captureReaderSurfaceAsync(screenRect, contentView) { bmp ->
+            if (gen != downCaptureGen) {
+                bmp?.recycle()
+                return@captureReaderSurfaceAsync
+            }
+            if (bmp != null) {
+                configureOverlay(overlay)
+                overlay.playAutoTurn(bmp, forward)
+            }
+            performNavigatorTurn(readerFrag, forward, animated = false)
         }
-        overlay.playAutoTurn(bmp, forward)
         return true
     }
 
@@ -601,11 +857,6 @@ class MainActivity : AudioServiceFragmentActivity() {
         }
     }
 
-    private fun discardDownBitmap() {
-        downEdgeBitmap?.let { if (!it.isRecycled) it.recycle() }
-        downEdgeBitmap = null
-    }
-
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (forwardingSyntheticCancel) return super.dispatchTouchEvent(ev)
 
@@ -614,7 +865,9 @@ class MainActivity : AudioServiceFragmentActivity() {
                 touchTracking = false
                 isCurlDragging = false
                 dragRejected = false
+                downCaptureGen++
                 discardDownBitmap()
+                pendingSnapshotConsumer = null
                 velocityTracker?.recycle()
                 velocityTracker = null
             }
@@ -628,11 +881,11 @@ class MainActivity : AudioServiceFragmentActivity() {
             return super.dispatchTouchEvent(ev)
         }
 
-        contentView.getLocationOnScreen(tempLoc)
-        val left = tempLoc[0].toFloat()
-        val top = tempLoc[1].toFloat()
-        val width = contentView.width.toFloat()
-        val height = contentView.height.toFloat()
+        val viewportRect = resolveScreenViewportRect(contentView) ?: return super.dispatchTouchEvent(ev)
+        val left = viewportRect.left.toFloat()
+        val top = viewportRect.top.toFloat()
+        val width = viewportRect.width().toFloat()
+        val height = viewportRect.height().toFloat()
         val edgeStripPx = 24f * resources.displayMetrics.density
 
         when (ev.actionMasked) {
@@ -640,7 +893,9 @@ class MainActivity : AudioServiceFragmentActivity() {
                 touchTracking = false
                 isCurlDragging = false
                 dragRejected = false
+                downCaptureGen++
                 discardDownBitmap()
+                pendingSnapshotConsumer = null
                 velocityTracker?.recycle()
                 velocityTracker = null
 
@@ -650,13 +905,27 @@ class MainActivity : AudioServiceFragmentActivity() {
                     ev.rawY >= top &&
                     ev.rawY <= top + height
                 ) {
+                    findPageCurlOverlay()?.cancelImmediately()
                     touchTracking = true
                     downX = ev.rawX
                     downY = ev.rawY
+                    lastCurlX = ev.rawX
                     downTime = SystemClock.uptimeMillis()
-                    val relX = (ev.rawX - left) / width
-                    if (relX < 0.24f || relX > 0.76f) {
-                        downEdgeBitmap = captureReaderBitmap(contentView)
+                    val gen = downCaptureGen
+                    captureReaderSurfaceAsync(viewportRect, contentView) { bmp ->
+                        if (gen != downCaptureGen) {
+                            bmp?.recycle()
+                            return@captureReaderSurfaceAsync
+                        }
+                        val consumer = pendingSnapshotConsumer
+                        if (consumer != null) {
+                            pendingSnapshotConsumer = null
+                            consumer(bmp)
+                        } else if (touchTracking && !isCurlDragging && downEdgeBitmap == null) {
+                            downEdgeBitmap = bmp
+                        } else {
+                            bmp?.recycle()
+                        }
                     }
                 }
                 return super.dispatchTouchEvent(ev)
@@ -666,12 +935,17 @@ class MainActivity : AudioServiceFragmentActivity() {
                 if (!touchTracking) return super.dispatchTouchEvent(ev)
                 if (ev.pointerCount > 1) {
                     if (isCurlDragging) {
+                        val hadPending = pendingSnapshotConsumer != null
+                        pendingSnapshotConsumer = null
                         isCurlDragging = false
-                        performNavigatorTurn(readerFrag, !curlForward, animated = false)
-                        findPageCurlOverlay()?.finishAnimation(toComplete = false, durationMs = 180L)
+                        if (!hadPending) {
+                            performNavigatorTurn(readerFrag, !curlForward, animated = false)
+                            findPageCurlOverlay()?.finishAnimation(toComplete = false, durationMs = 180L)
+                        }
                     }
                     touchTracking = false
                     dragRejected = true
+                    downCaptureGen++
                     discardDownBitmap()
                     velocityTracker?.recycle()
                     velocityTracker = null
@@ -683,6 +957,7 @@ class MainActivity : AudioServiceFragmentActivity() {
                 if (!isCurlDragging && !dragRejected) {
                     if (abs(dy) > touchSlop && abs(dy) > abs(dx)) {
                         dragRejected = true
+                        downCaptureGen++
                         discardDownBitmap()
                         return super.dispatchTouchEvent(ev)
                     }
@@ -690,30 +965,33 @@ class MainActivity : AudioServiceFragmentActivity() {
                         val forward = dx < 0f
                         val overlay = ensurePageCurlOverlay()
                         if (overlay != null && canTurnPage(readerRoot, forward)) {
-                            overlay.configure(
-                                effectsMode,
-                                effectsPaperColor,
-                                effectsIsDark,
-                                hardwareAccelerationEnabled,
-                            )
-                            val bmp = downEdgeBitmap?.also { downEdgeBitmap = null }
-                                ?: captureReaderBitmap(contentView)
-                            if (bmp != null && performNavigatorTurn(readerFrag, forward, animated = false)) {
-                                isCurlDragging = true
-                                curlForward = forward
-                                velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
-                                sendSyntheticCancel(ev)
-                                overlay.startInteractiveDrag(bmp, forward, abs(dx) / width)
-                                return true
+                            isCurlDragging = true
+                            curlForward = forward
+                            lastCurlX = ev.rawX
+                            velocityTracker = VelocityTracker.obtain().apply { addMovement(ev) }
+                            sendSyntheticCancel(ev)
+                            val ready = downEdgeBitmap?.also { downEdgeBitmap = null }
+                            if (ready != null) {
+                                startCurlDragAndTurn(ready, readerFrag, overlay, width)
+                            } else {
+                                pendingSnapshotConsumer = { bmp ->
+                                    if (isCurlDragging && bmp != null) {
+                                        startCurlDragAndTurn(bmp, readerFrag, overlay, width)
+                                    } else {
+                                        bmp?.recycle()
+                                    }
+                                }
                             }
-                            bmp?.recycle()
+                            return true
                         }
                         dragRejected = true
+                        downCaptureGen++
                         discardDownBitmap()
                     }
                 }
 
                 if (isCurlDragging) {
+                    lastCurlX = ev.rawX
                     velocityTracker?.addMovement(ev)
                     val p = (if (curlForward) (downX - ev.rawX) else (ev.rawX - downX)) / width
                     findPageCurlOverlay()?.updateInteractiveDrag(p)
@@ -739,6 +1017,31 @@ class MainActivity : AudioServiceFragmentActivity() {
                     val flickSpeed = if (curlForward) -vx else vx
                     val committed = ev.actionMasked == MotionEvent.ACTION_UP &&
                         (p > 0.16f || flickSpeed > 350f * resources.displayMetrics.density)
+
+                    if (pendingSnapshotConsumer != null) {
+                        if (committed) {
+                            val overlay = ensurePageCurlOverlay()
+                            val turnForward = curlForward
+                            pendingSnapshotConsumer = { bmp ->
+                                if (bmp != null && overlay != null) {
+                                    configureOverlay(overlay)
+                                    overlay.playAutoTurn(bmp, turnForward)
+                                    mainHandler.post {
+                                        performNavigatorTurn(readerFrag, turnForward, animated = false)
+                                    }
+                                } else {
+                                    bmp?.recycle()
+                                    performNavigatorTurn(readerFrag, turnForward, animated = false)
+                                }
+                            }
+                        } else {
+                            downCaptureGen++
+                            pendingSnapshotConsumer = null
+                        }
+                        return true
+                    }
+
+                    downCaptureGen++
                     if (committed) {
                         findPageCurlOverlay()?.finishAnimation(toComplete = true, durationMs = 220L)
                     } else {
@@ -759,27 +1062,35 @@ class MainActivity : AudioServiceFragmentActivity() {
                 if (isTap && (relX < 0.24f || relX > 0.76f)) {
                     val forward = relX > 0.76f
                     val overlay = ensurePageCurlOverlay()
-                    val bmp = downEdgeBitmap?.also { downEdgeBitmap = null }
-                        ?: captureReaderBitmap(contentView)
-                    if (overlay != null &&
-                        bmp != null &&
-                        canTurnPage(readerRoot, forward) &&
-                        performNavigatorTurn(readerFrag, forward, animated = false)
-                    ) {
-                        overlay.configure(
-                            effectsMode,
-                            effectsPaperColor,
-                            effectsIsDark,
-                            hardwareAccelerationEnabled,
-                        )
+                    if (overlay != null && canTurnPage(readerRoot, forward)) {
                         sendSyntheticCancel(ev)
-                        overlay.playAutoTurn(bmp, forward)
+                        val ready = downEdgeBitmap?.also { downEdgeBitmap = null }
+                        if (ready != null) {
+                            downCaptureGen++
+                            configureOverlay(overlay)
+                            overlay.playAutoTurn(ready, forward)
+                            mainHandler.post {
+                                performNavigatorTurn(readerFrag, forward, animated = false)
+                            }
+                        } else {
+                            pendingSnapshotConsumer = { bmp ->
+                                if (bmp != null) {
+                                    configureOverlay(overlay)
+                                    overlay.playAutoTurn(bmp, forward)
+                                    mainHandler.post {
+                                        performNavigatorTurn(readerFrag, forward, animated = false)
+                                    }
+                                } else {
+                                    performNavigatorTurn(readerFrag, forward, animated = false)
+                                }
+                            }
+                        }
                         return true
                     }
-                    bmp?.recycle()
-                } else {
-                    discardDownBitmap()
                 }
+                downCaptureGen++
+                discardDownBitmap()
+                pendingSnapshotConsumer = null
                 return super.dispatchTouchEvent(ev)
             }
         }
@@ -803,6 +1114,7 @@ class MainActivity : AudioServiceFragmentActivity() {
 
     override fun onDestroy() {
         discardDownBitmap()
+        pendingSnapshotConsumer = null
         velocityTracker?.recycle()
         velocityTracker = null
         ioExecutor.shutdownNow()

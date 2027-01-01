@@ -79,6 +79,12 @@ class ReaderCssChannel {
     required bool chromeVisible,
     required bool modalOpen,
     required bool hwAccel,
+    int warmOverlayColor = 0,
+    double dimAlpha = 0.0,
+    int leftPx = 0,
+    int topPx = 0,
+    int widthPx = 0,
+    int heightPx = 0,
   }) async {
     try {
       await _method.invokeMethod<void>('setReaderEffectsConfig', {
@@ -91,6 +97,12 @@ class ReaderCssChannel {
         'chromeVisible': chromeVisible,
         'modalOpen': modalOpen,
         'hwAccel': hwAccel,
+        'warmOverlayColor': warmOverlayColor,
+        'dimAlpha': dimAlpha,
+        'leftPx': leftPx,
+        'topPx': topPx,
+        'widthPx': widthPx,
+        'heightPx': heightPx,
       });
     } on MissingPluginException {
       // Safe no-op.

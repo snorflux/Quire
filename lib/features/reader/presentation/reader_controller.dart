@@ -106,14 +106,17 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
   final Book book;
   late final ReaderEngine engine;
   late final ReaderTtsService ttsService;
-  final controlsNotifier = ValueNotifier<bool>(true);
+  final controlsNotifier = ValueNotifier<bool>(false);
   final pageTurnController = PageTurnController();
 
   final _subs = <StreamSubscription<dynamic>>[];
   StreamSubscription<HardwareKeyAction>? _hardwareKeySub;
   Timer? _autoScrollTimer;
   Timer? _hudTimer;
+  Timer? _saveLocatorTimer;
+  ReaderLocator? _pendingSaveLocator;
   bool _modalOpen = false;
+  ({int left, int top, int width, int height})? _viewportRectPx;
   bool _disposed = false;
 
   @override
@@ -177,7 +180,15 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
       engine.locatorStream.listen((locator) {
         if (_disposed) return;
         state = state.copyWith(currentLocator: locator);
-        unawaited(libRepo.saveLocator(book.id, locator));
+        _pendingSaveLocator = locator;
+        _saveLocatorTimer?.cancel();
+        _saveLocatorTimer = Timer(const Duration(milliseconds: 350), () {
+          final pending = _pendingSaveLocator;
+          _pendingSaveLocator = null;
+          if (!_disposed && pending != null) {
+            unawaited(libRepo.saveLocator(book.id, pending));
+          }
+        });
       }),
     );
 
@@ -260,6 +271,13 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     _syncNativeEffectsConfig();
   }
 
+  void setViewportRectPx(int left, int top, int width, int height) {
+    final next = (left: left, top: top, width: width, height: height);
+    if (_viewportRectPx == next) return;
+    _viewportRectPx = next;
+    _syncNativeEffectsConfig();
+  }
+
   void _syncNativeEffectsConfig() {
     if (_disposed) return;
     final prefs = ref.read(readerPreferencesProvider);
@@ -270,6 +288,11 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
       ReaderThemeMode.sepia => 0xFFF6ECD9,
       ReaderThemeMode.night => 0xFF171614,
     };
+    final warmColor = prefs.warmFilterEnabled
+        ? (((prefs.warmFilterOpacity * 255).round().clamp(0, 255) << 24) |
+            (prefs.warmFilterColorArgb & 0x00FFFFFF))
+        : 0;
+    final vp = _viewportRectPx;
 
     unawaited(
       ref.read(readerCssChannelProvider).setReaderEffectsConfig(
@@ -282,6 +305,12 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
             chromeVisible: controlsNotifier.value,
             modalOpen: _modalOpen,
             hwAccel: prefs.hardwareAccelerationEnabled,
+            warmOverlayColor: warmColor,
+            dimAlpha: prefs.screenDimOpacity,
+            leftPx: vp?.left ?? 0,
+            topPx: vp?.top ?? 0,
+            widthPx: vp?.width ?? 0,
+            heightPx: vp?.height ?? 0,
           ),
     );
   }
@@ -610,6 +639,12 @@ class ReaderSessionController extends Notifier<ReaderSessionState> {
     _disposed = true;
     _autoScrollTimer?.cancel();
     _hudTimer?.cancel();
+    _saveLocatorTimer?.cancel();
+    final pendingSave = _pendingSaveLocator;
+    _pendingSaveLocator = null;
+    if (pendingSave != null) {
+      unawaited(ref.read(libraryRepositoryProvider).saveLocator(book.id, pendingSave));
+    }
     for (final sub in _subs) {
       unawaited(sub.cancel());
     }

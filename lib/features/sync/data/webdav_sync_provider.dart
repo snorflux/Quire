@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../../../core/errors/app_exception.dart';
+import '../../../core/platform/local_network_channel.dart';
 import '../domain/sync_payload.dart';
 import '../domain/sync_provider.dart';
 
@@ -27,6 +28,9 @@ class WebDavSyncProvider implements SyncProvider {
   @override
   Future<bool> testConnection() async {
     try {
+      if (!await LocalNetworkChannel.ensureAccessForUri(baseUri)) {
+        return false;
+      }
       final req = http.Request('PROPFIND', baseUri)
         ..headers.addAll({..._authHeaders(), 'Depth': '0'});
       final streamed =
@@ -39,6 +43,11 @@ class WebDavSyncProvider implements SyncProvider {
 
   @override
   Future<BookSyncPayload?> pullBookState(String bookId) async {
+    if (!await LocalNetworkChannel.ensureAccessForUri(baseUri)) {
+      throw SyncException(
+        'Local network permission is required to sync with ${baseUri.host}.',
+      );
+    }
     final target = _stateUri(bookId);
     final res = await _http
         .get(target, headers: _authHeaders())
@@ -53,6 +62,11 @@ class WebDavSyncProvider implements SyncProvider {
 
   @override
   Future<void> pushBookState(BookSyncPayload payload) async {
+    if (!await LocalNetworkChannel.ensureAccessForUri(baseUri)) {
+      throw SyncException(
+        'Local network permission is required to sync with ${baseUri.host}.',
+      );
+    }
     await _ensureDirectories();
     final res = await _http
         .put(
