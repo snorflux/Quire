@@ -54,7 +54,7 @@ Quire pairs tactile, print-inspired typography with deterministic annotation anc
    - Foreground service media permissions and document view/send intents are declared in `AndroidManifest.xml`.
 4. **iOS notes:**
    - Run `cd ios && pod install` on macOS before `flutter run`.
-   - Volume-button interception and broad directory watching are intentionally unsupported on iOS due to App Store / sandbox restrictions (see `REQUIREMENTS.md`).
+   - Volume-button interception and broad directory watching are intentionally unsupported on iOS due to App Store / sandbox restrictions.
 5. **Run & Verify:**
    ```bash
    flutter analyze
@@ -69,8 +69,6 @@ Quire pairs tactile, print-inspired typography with deterministic annotation anc
 ---
 
 ## Architecture & Milestones
-
-See [REQUIREMENTS.md](REQUIREMENTS.md) for the full functional and architectural specification.
 
 - **Core Architecture:** Clean feature-first layout (`lib/features/{library,reader,opds,sync}` + `lib/core/{platform,storage,theme,widgets}`)
 - **Library & Import:** EPUB/CBZ/PDF metadata & cover extraction, SAF folder batch import, Author/Series directory, Google Fonts & local font vault

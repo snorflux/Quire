@@ -1,7 +1,7 @@
 name: sun_reader
 description: "Quire — local-first, bloat-free cross-platform e-book reader powered by Readium and PDFium."
 publish_to: 'none'
-version: 0.1.0+1
+version: 1.0.0+2
 
 environment:
   sdk: ^3.14.4

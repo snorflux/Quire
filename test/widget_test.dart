@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:sun_reader/core/platform/local_network_channel.dart';
 import 'package:sun_reader/core/theme/sun_reader_theme.dart';
+import 'package:sun_reader/features/landing/quire_landing_page.dart';
 import 'package:sun_reader/features/library/data/book_metadata_extractor.dart';
 import 'package:sun_reader/features/library/domain/book.dart';
 import 'package:sun_reader/features/library/presentation/library_controller.dart';
@@ -352,5 +353,42 @@ void main() {
       updatedAt: now,
     );
     expect(resolveChapterTitle(byHref, toc, bookTitle: 'Dune'), 'Chapter One');
+  });
+
+  testWidgets(
+      'QuireLandingApp switches themes, turns pages, and opens legal pages', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(const QuireLandingApp());
+    await tester.pump();
+
+    expect(find.text('Quire'), findsOneWidget);
+    expect(find.text('A calm place for books that belong to you.'), findsOneWidget);
+    expect(find.textContaining('(1/3)'), findsOneWidget);
+
+    await tester.tap(find.text('E-Ink'));
+    await tester.pump();
+    await tester.tap(find.text('Next'));
+    await tester.pump();
+
+    expect(find.textContaining('(2/3)'), findsOneWidget);
+
+    await tester.tap(find.text('Privacy'));
+    await tester.pump();
+    expect(find.text('Privacy Policy'), findsNWidgets(2));
+    expect(find.text('No Analytics, Ads, or Accounts'), findsOneWidget);
+
+    await tester.tap(find.text('Terms'));
+    await tester.pump();
+    expect(find.text('Terms & Conditions'), findsNWidgets(2));
+    expect(find.text('User Content & Copyright Responsibility'), findsOneWidget);
+
+    await tester.tap(find.text('Back to Quire'));
+    await tester.pump();
+    expect(find.text('A calm place for books that belong to you.'), findsOneWidget);
   });
 }
